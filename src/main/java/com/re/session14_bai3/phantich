@@ -1,0 +1,138 @@
+================================================================
+  PHAN 1 - BAO CAO PHAN TICH & THIET KE GIAI PHAP
+  Bai tap: Chot Don Flash Sale (Concurrency & Isolation Level)
+================================================================
+
+----------------------------------------------------------------
+I. PHAN TICH BAI TOAN (I/O)
+----------------------------------------------------------------
+
+INPUT (Du lieu dau vao):
+  - productId    : ID san pham tham gia Flash Sale (iPhone 15)
+  - customerId   : ID khach hang nhan "Mua ngay"
+  - quantity     : So luong muon mua (thuong = 1)
+  - product.stock: So luong ton kho hien tai trong DB (vi du: 5)
+
+OUTPUT (Ket qua mong doi):
+  [Truong hop 1 - Thanh cong]
+    - Tao moi 1 ban ghi Order trang thai "CONFIRMED"
+    - product.stock giam dung so luong: 5 - 1 = 4
+    - Tra ve thong bao: "Dat hang thanh cong!"
+
+  [Truong hop 2 - Het hang]
+    - KHONG tao Order
+    - product.stock giu nguyen, KHONG thay doi
+    - Tra ve thong bao: "Het hang, chuc ban may man lan sau!"
+
+  [Truong hop 3 - Tranh chap dong thoi]
+    - Chi 1 trong N luong thang, cac luong con lai bi tu choi
+    - product.stock KHONG bao gio < 0
+    - Luong thua tra ve: "He thong dang ban, vui long thu lai sau"
+
+RANG BUOC BAT BUOC:
+  - Tong so Order "CONFIRMED" <= So luong hang ban dau
+  - product.stock >= 0 o moi thoi diem
+  - Khong the ban lo du co bao nhieu luong chay dong thoi
+
+----------------------------------------------------------------
+II. VI SAO XAY RA BAN LO? (Race Condition)
+----------------------------------------------------------------
+
+Kich ban 2 luong chay dong thoi (stock = 1):
+
+  Thread A (Khach A)          Thread B (Khach B)
+  ----------------------      ----------------------
+  Doc stock = 1               Doc stock = 1
+  Kiem tra: 1 >= 1 => OK      Kiem tra: 1 >= 1 => OK
+  Tao Order cho Khach A       Tao Order cho Khach B
+  stock = 1 - 1 = 0           stock = 1 - 1 = 0
+  COMMIT                      COMMIT
+  ----------------------      ----------------------
+  Ket qua: 2 don duoc xac nhan nhung chi con 1 hang!
+  => BAN LO (Over-selling)!
+
+Nguyen nhan goc re:
+  Ca 2 thread cung DOC stock = 1 truoc khi thread nao COMMIT.
+  Day la van de "Dirty Read / Non-Repeatable Read" kinh dien.
+  Giai phap: Phai KHOA dong du lieu ngay luc doc de thread khac
+  khong the doc gia tri cu truoc khi thread hien tai commit.
+
+----------------------------------------------------------------
+III. DE XUAT GIAI PHAP: PESSIMISTIC WRITE LOCK
+----------------------------------------------------------------
+
+Co 2 huong chinh:
+
+  [Huong A] Optimistic Lock (@Version)
+    - Them cot @Version vao entity Product.
+    - Khi 2 thread cung doc version=1, thread nao commit sau
+      se bi nem OptimisticLockException vi version da tang.
+    - Uu diem : Khong khoa DB, hieu nang cao voi it tranh chap.
+    - Nhuoc diem: Phai retry logic, khong phu hop flash sale
+      vi tranh chap xay ra LIEN TUC, retry khong hieu qua.
+
+  [Huong B] Pessimistic Write Lock  <== CHON GIAI PHAP NAY
+    - Dung session.get(..., LockMode.PESSIMISTIC_WRITE)
+    - Hibernate sinh ra: SELECT ... FOR UPDATE
+    - Dong du lieu bi KHOA ngay luc doc, thread khac phai CHO
+      den khi thread hien tai commit/rollback moi duoc chay.
+    - Uu diem : Ngan chan tuyet doi viec ban lo, don gian.
+    - Nhuoc diem: Throughput thap hon, phu hop flash sale vi
+      tinh chinh xac quan trong hon toc do.
+
+  LY DO CHON PESSIMISTIC:
+    Flash Sale la nghiep vu co tranh chap CAO (hang nghin nguoi
+    cung bam mot luc). Optimistic Lock se gay ra qua nhieu retry
+    lien tiep, cuoi cung van phai xep hang. Pessimistic Lock xep
+    hang ngay tu dau, don gian va du bao duoc ket qua tot hon.
+
+----------------------------------------------------------------
+IV. THIET KE CAC BUOC (FLOWCHART DAU DONG)
+----------------------------------------------------------------
+
+  [START] Khach nhan "Mua ngay"
+       |
+  [1]  Mo Session + beginTransaction()
+       |
+  [2]  SELECT product FOR UPDATE       <-- Khoa dong, thread khac
+       |    (PESSIMISTIC_WRITE)             phai cho tai day
+       |
+  [3]  product == null?
+       |-- YES --> throw "San pham khong ton tai" --> [ROLLBACK] --> [END]
+       |-- NO  --> tiep tuc
+       |
+  [4]  product.stock >= quantity?
+       |-- NO  --> throw "Het hang!"             --> [ROLLBACK] --> [END]
+       |-- YES --> tiep tuc
+       |
+  [5]  Tao Order moi, status = "CONFIRMED"
+       session.persist(order)
+       |
+  [6]  product.stock = product.stock - quantity
+       session.update(product)
+       |
+  [7]  transaction.commit()            <-- Giai phong khoa
+       |
+  [END] Tra ve "Dat hang thanh cong!"
+
+  [BAT KY BUOC NAO LOI]
+       |
+  [C]  catch PessimisticLockException / Exception
+       transaction.rollback()
+       Tra ve thong bao than thien
+       session.close()
+
+----------------------------------------------------------------
+V. SO SANH OPTIMISTIC vs PESSIMISTIC
+----------------------------------------------------------------
+
++--------------------+----------------------+--------------------+
+| Tieu chi           | Optimistic Lock      | Pessimistic Lock   |
++--------------------+----------------------+--------------------+
+| Co che             | @Version check       | SELECT FOR UPDATE  |
+| Khoa DB            | Khong                | Co                 |
+| Tranh chap thap    | Rat tot              | Tot                |
+| Tranh chap cao     | Nhieu retry, cham    | Xep hang, on dinh  |
+| Flash Sale         | Khong phu hop        | Phu hop            |
+| Exception          | OptimisticLockExc.   | PessimisticLockExc.|
++--------------------+----------------------+--------------------+
